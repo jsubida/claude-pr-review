@@ -1,0 +1,147 @@
+name: Claude PR Review
+description: Review pull requests with Claude (Claude Agent SDK, read-only and sandboxed) and post inline comments.
+author: jsubida
+branding:
+  icon: eye
+  color: orange
+
+inputs:
+  anthropic-api-key:
+    description: Claude API key. Store it as a secret (e.g. secrets.ANTHROPIC_API_KEY).
+    required: true
+  github-token:
+    description: Token used to read the PR and post the review. Needs pull-requests:write and contents:read.
+    default: ${{ github.token }}
+  model:
+    description: Claude model ID or alias.
+    default: claude-sonnet-5-5
+  effort:
+    description: "Reasoning effort: low, medium, high, xhigh, max, or none (omit, for models without effort support)."
+    default: medium
+  max-budget-usd:
+    description: Hard stop for one review, in USD (client-side estimate; leave headroom).
+    default: "1.00"
+  max-turns:
+    description: Maximum agent turns (each file lookup uses one).
+    default: "30"
+  max-diff-chars:
+    description: Character budget for the diff placed in the prompt. Larger diffs are truncated; the agent can still Read files.
+    default: "150000"
+  exclude:
+    description: Extra glob patterns (one per line) to exclude from review. Excluded files are deleted from the agent's checkout.
+    default: ""
+  default-excludes:
+    description: Also apply the built-in excludes (lockfiles, build output, data files such as *.csv, secrets such as .env).
+    default: "true"
+  instructions:
+    description: Extra review instructions (e.g. "Flag any logging of participant identifiers").
+    default: ""
+  instructions-file:
+    description: Repo file with review instructions, read from the PR's base branch. Set to "" to disable.
+    default: .github/claude-review.md
+  trigger-phrase:
+    description: Comment prefix that requests a review on demand. Anything after it is passed as extra instructions.
+    default: /claude-review
+  review-drafts:
+    description: Review draft PRs automatically. On-demand comment reviews always run.
+    default: "false"
+  min-severity:
+    description: "Lowest severity posted: nit, minor, major, critical."
+    default: minor
+  max-comments:
+    description: Maximum inline comments per review (extras go in the review body).
+    default: "25"
+  pr-number:
+    description: Review this PR number (for workflow_dispatch). Leave empty to use the triggering event.
+    default: ""
+  dry-run:
+    description: Print the review to the job log instead of posting it.
+    default: "false"
+
+outputs:
+  should-run:
+    description: Whether a review ran.
+    value: ${{ steps.resolve.outputs.should-run }}
+  skipped-reason:
+    description: Why the review was skipped, if it was.
+    value: ${{ steps.resolve.outputs.skipped-reason }}
+  cost-usd:
+    description: Estimated cost of the review in USD.
+    value: ${{ steps.review.outputs.cost-usd }}
+  comments-posted:
+    description: Number of inline comments posted.
+    value: ${{ steps.review.outputs.comments-posted }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.12"
+        update-environment: false
+      id: python
+
+    - name: Decide whether to review
+      id: resolve
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        PY: ${{ steps.python.outputs.python-path }}
+        CPR_HAS_KEY: ${{ inputs.anthropic-api-key != '' }}
+        CPR_GITHUB_TOKEN: ${{ inputs.github-token }}
+        CPR_TRIGGER_PHRASE: ${{ inputs.trigger-phrase }}
+        CPR_REVIEW_DRAFTS: ${{ inputs.review-drafts }}
+        CPR_PR_NUMBER: ${{ inputs.pr-number }}
+      run: '"$PY" -m pr_review resolve'
+
+    - name: Check out PR head (read-only, no credentials)
+      if: steps.resolve.outputs.should-run == 'true'
+      uses: actions/checkout@v7
+      with:
+        ref: ${{ steps.resolve.outputs.head-sha }}
+        path: _claude_review_src
+        persist-credentials: false
+        fetch-depth: 1
+        lfs: false
+        submodules: false
+
+    - name: Install Claude Agent SDK
+      if: steps.resolve.outputs.should-run == 'true'
+      shell: bash
+      env:
+        PY: ${{ steps.python.outputs.python-path }}
+        REQS: ${{ github.action_path }}/requirements.txt
+      run: '"$PY" -m pip install --disable-pip-version-check --quiet -r "$REQS"'
+
+    - name: Review
+      id: review
+      if: steps.resolve.outputs.should-run == 'true'
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        PY: ${{ steps.python.outputs.python-path }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        CPR_GITHUB_TOKEN: ${{ inputs.github-token }}
+        CPR_MODEL: ${{ inputs.model }}
+        CPR_EFFORT: ${{ inputs.effort }}
+        CPR_MAX_BUDGET_USD: ${{ inputs.max-budget-usd }}
+        CPR_MAX_TURNS: ${{ inputs.max-turns }}
+        CPR_MAX_DIFF_CHARS: ${{ inputs.max-diff-chars }}
+        CPR_EXCLUDE: ${{ inputs.exclude }}
+        CPR_DEFAULT_EXCLUDES: ${{ inputs.default-excludes }}
+        CPR_INSTRUCTIONS: ${{ inputs.instructions }}
+        CPR_INSTRUCTIONS_FILE: ${{ inputs.instructions-file }}
+        CPR_TRIGGER_PHRASE: ${{ inputs.trigger-phrase }}
+        CPR_MIN_SEVERITY: ${{ inputs.min-severity }}
+        CPR_MAX_COMMENTS: ${{ inputs.max-comments }}
+        CPR_DRY_RUN: ${{ inputs.dry-run }}
+        CPR_SRC_DIR: ${{ github.workspace }}/_claude_review_src
+      run: '"$PY" -m pr_review run'
+
+    - name: Clean up checkout
+      if: always() && steps.resolve.outputs.should-run == 'true'
+      shell: bash
+      env:
+        SRC: ${{ github.workspace }}/_claude_review_src
+      run: rm -rf "$SRC"

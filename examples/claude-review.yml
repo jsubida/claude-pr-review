@@ -1,0 +1,44 @@
+# Copy to .github/workflows/claude-review.yml in any repo you want reviewed.
+# Requires a repo or org secret named ANTHROPIC_API_KEY.
+name: Claude PR review
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]   # add "synchronize" to re-review on every push (costs more)
+  issue_comment:
+    types: [created]                               # "/claude-review" comment = on-demand review
+  workflow_dispatch:
+    inputs:
+      pr-number:
+        description: Pull request number to review
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    # Skip ordinary comments without starting the action.
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '/claude-review') &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: claude-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr-number }}
+      cancel-in-progress: true
+    steps:
+      - uses: jsubida/claude-pr-review@v1
+        with:
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          pr-number: ${{ inputs.pr-number }}
+          # model: claude-sonnet-5-5      # or claude-haiku-5-5 (cheapest), claude-opus-5-5 (deepest)
+          # effort: medium                # low | medium | high
+          # max-budget-usd: "1.00"
+          # min-severity: minor           # nit | minor | major | critical
+          # exclude: |
+          #   **/fixtures/**
+          #   studies/**/exports/**
