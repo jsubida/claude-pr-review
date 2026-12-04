@@ -1,5 +1,5 @@
 name: Claude PR Review
-description: Review pull requests with Claude (Claude Agent SDK, read-only and sandboxed) and post inline comments.
+description: Review pull requests with Claude (Claude Agent SDK, read-only and sandboxed) and post inline comments. API key or keyless federation.
 author: jsubida
 branding:
   icon: eye
@@ -7,8 +7,20 @@ branding:
 
 inputs:
   anthropic-api-key:
-    description: Claude API key. Store it as a secret (e.g. secrets.ANTHROPIC_API_KEY).
-    required: true
+    description: Claude API key (store it as a secret). Not needed when using Workload Identity Federation.
+    default: ""
+  federation-rule-id:
+    description: "Workload Identity Federation rule ID (fdrl_...). Use with organization-id and service-account-id instead of an API key; the job needs `permissions: id-token: write`. Takes precedence over anthropic-api-key."
+    default: ""
+  organization-id:
+    description: Anthropic organization ID (UUID), for federation.
+    default: ""
+  service-account-id:
+    description: Anthropic service account ID (svac_...), for federation.
+    default: ""
+  workspace-id:
+    description: Workspace ID (wrkspc_...), for federation. Only needed when the rule is enabled for more than one workspace.
+    default: ""
   github-token:
     description: Token used to read the PR and post the review. Needs pull-requests:write and contents:read.
     default: ${{ github.token }}
@@ -89,6 +101,9 @@ runs:
       env:
         PY: ${{ steps.python.outputs.python-path }}
         CPR_HAS_KEY: ${{ inputs.anthropic-api-key != '' }}
+        CPR_FEDERATION_RULE_ID: ${{ inputs.federation-rule-id }}
+        CPR_ORGANIZATION_ID: ${{ inputs.organization-id }}
+        CPR_SERVICE_ACCOUNT_ID: ${{ inputs.service-account-id }}
         CPR_GITHUB_TOKEN: ${{ inputs.github-token }}
         CPR_TRIGGER_PHRASE: ${{ inputs.trigger-phrase }}
         CPR_REVIEW_DRAFTS: ${{ inputs.review-drafts }}
@@ -122,6 +137,10 @@ runs:
       env:
         PY: ${{ steps.python.outputs.python-path }}
         ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        CPR_FEDERATION_RULE_ID: ${{ inputs.federation-rule-id }}
+        CPR_ORGANIZATION_ID: ${{ inputs.organization-id }}
+        CPR_SERVICE_ACCOUNT_ID: ${{ inputs.service-account-id }}
+        CPR_WORKSPACE_ID: ${{ inputs.workspace-id }}
         CPR_GITHUB_TOKEN: ${{ inputs.github-token }}
         CPR_MODEL: ${{ inputs.model }}
         CPR_EFFORT: ${{ inputs.effort }}

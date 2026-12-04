@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .diff import FilePatch, render_diff, validate_comments
+from .federation import FederationConfig, FederationError, OidcTokenWriter, apply_environment, oidc_available
 from .github import GitHub, GitHubError
 from .guard import DEFAULT_EXCLUDES, PathGuard, Redactor, matches_any, sanitize_checkout
 
@@ -54,6 +55,13 @@ class Config:
     pr_number: int | None = None
     src_dir: Path = Path("_claude_review_src")
     state_file: Path = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "claude-pr-review.json"
+    federation: FederationConfig | None = None
+
+    @property
+    def auth_mode(self) -> str:
+        if self.federation and self.federation.configured:
+            return "federation"
+        return "api-key" if self.anthropic_key else "none"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -79,6 +87,12 @@ class Config:
             dry_run=_bool(e.get("CPR_DRY_RUN")),
             pr_number=int(pr) if pr.isdigit() else None,
             src_dir=Path(e.get("CPR_SRC_DIR") or cls.src_dir),
+            federation=FederationConfig(
+                rule_id=e.get("CPR_FEDERATION_RULE_ID", "").strip(),
+                organization_id=e.get("CPR_ORGANIZATION_ID", "").strip(),
+                service_account_id=e.get("CPR_SERVICE_ACCOUNT_ID", "").strip(),
+                workspace_id=e.get("CPR_WORKSPACE_ID", "").strip(),
+            ),
         )
 
 
@@ -120,12 +134,26 @@ class Resolution:
     head_sha: str = ""
     comment_id: int | None = None
     extra_instructions: str = ""
+    error: bool = False  # misconfiguration: fail the job instead of skipping quietly
 
 
 def resolve(cfg: Config, event_name: str, event: dict, gh: GitHub | None) -> Resolution:
     """Decide whether this event should trigger a review and which PR/commit to review."""
-    if not (cfg.anthropic_key or os.environ.get("CPR_HAS_KEY") == "true"):
-        return Resolution(False, "ANTHROPIC_API_KEY is empty (secrets are not passed to pull requests from forks; "
+    fed = cfg.federation
+    if fed and fed.configured:
+        if fed.missing():
+            return Resolution(False, "federation-rule-id is set but these inputs are empty: " + ", ".join(fed.missing()),
+                              error=True)
+        if not oidc_available():
+            head = ((event.get("pull_request") or {}).get("head") or {}).get("repo") or {}
+            if head.get("full_name") and head.get("full_name") != cfg.repo:
+                return Resolution(False, "pull requests from forks can't get a GitHub OIDC token; "
+                                         f"a maintainer can comment `{cfg.trigger_phrase}` instead")
+            return Resolution(False, "federation is configured but the job has no GitHub OIDC token: add "
+                                     "`permissions: id-token: write` to the workflow", error=True)
+    elif not (cfg.anthropic_key or os.environ.get("CPR_HAS_KEY") == "true"):
+        return Resolution(False, "no Claude credentials: ANTHROPIC_API_KEY is empty and federation isn't configured "
+                                 "(secrets are not passed to pull requests from forks; "
                                  f"a maintainer can comment `{cfg.trigger_phrase}` instead)")
 
     if cfg.pr_number:  # explicit override, e.g. workflow_dispatch
@@ -179,10 +207,13 @@ def cmd_resolve(cfg: Config) -> int:
     set_output("head-sha", res.head_sha)
     set_output("skipped-reason", "" if res.should_run else res.reason)
     cfg.state_file.write_text(json.dumps(res.__dict__))
+    if res.error:
+        print(f"::error title=claude-pr-review::{res.reason}")
+        return 1
     if not res.should_run:
         notice(f"Skipping review: {res.reason}")
         return 0
-    print(f"Reviewing PR #{res.pr_number} at {res.head_sha[:12]}")
+    print(f"Reviewing PR #{res.pr_number} at {res.head_sha[:12]} (auth: {cfg.auth_mode})")
     if res.comment_id and gh:
         try:
             gh.react_to_comment(res.comment_id, "eyes")
@@ -225,7 +256,7 @@ def cmd_run(cfg: Config) -> int:
     if not number:
         print("No PR to review (run `resolve` first or set CPR_PR_NUMBER).")
         return 1
-    redact = Redactor([cfg.anthropic_key, cfg.github_token])
+    redact = Redactor([cfg.anthropic_key, cfg.github_token, os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")])
     gh = GitHub(cfg.github_token, cfg.repo)
     pr = gh.pull(int(number))
     head_sha = pr["head"]["sha"]
@@ -269,12 +300,27 @@ def cmd_run(cfg: Config) -> int:
     print(f"Prompt: {len(prompt):,} chars across {len(reviewable)} reviewable files; model={cfg.model} effort={cfg.effort}")
 
     guard = PathGuard(src, excludes)
+    writer: OidcTokenWriter | None = None
+    if cfg.auth_mode == "federation":
+        token_file = cfg.state_file.parent / "claude-pr-review-oidc.jwt"  # outside the checkout
+        try:
+            writer = OidcTokenWriter.from_env(token_file)
+            writer.start()
+        except (FederationError, OSError) as e:
+            print(f"::error title=claude-pr-review::Could not get a GitHub OIDC token: {redact(str(e))}")
+            return 1
+        apply_environment(cfg.federation, token_file)
+        print("Authenticating with Workload Identity Federation (no API key)")
     scrub_environment()
     effort = None if cfg.effort in {"none", "default"} else cfg.effort  # omit for models without effort support
-    result = asyncio.run(run_agent(
-        prompt, src, guard,
-        model=cfg.model, effort=effort, max_turns=cfg.max_turns, max_budget_usd=cfg.max_budget_usd,
-    ))
+    try:
+        result = asyncio.run(run_agent(
+            prompt, src, guard,
+            model=cfg.model, effort=effort, max_turns=cfg.max_turns, max_budget_usd=cfg.max_budget_usd,
+        ))
+    finally:
+        if writer:
+            writer.stop()
     cost = f"${result.cost_usd:.2f}" if result.cost_usd is not None else "cost n/a"
     footer = (f"claude-pr-review · {cfg.model} · effort {cfg.effort} · {cost} · {result.turns} turns · "
               f"{len(result.tool_calls)} file lookups · {head_sha[:7]}")
@@ -283,6 +329,9 @@ def cmd_run(cfg: Config) -> int:
 
     if result.review is None and result.subtype not in {"error_max_budget_usd", "error_max_turns"}:
         detail = "; ".join(result.errors) or result.text or "no structured review returned"
+        if cfg.auth_mode == "federation" and re.search(r"auth|401|credential", detail, re.I):
+            detail += (" | Federation hint: open Claude Console > Workload identity > Authentication history for the "
+                       "deny reason (match_subject_prefix usually means the rule's subject doesn't match this event).")
         print(f"::error title=claude-pr-review::Review failed ({result.subtype}): {redact(detail)[:500]}")
         step_summary(f"## Claude PR review: #{number}\n\nFailed: `{result.subtype}`. {redact(detail)[:500]}\n")
         set_output("cost-usd", f"{result.cost_usd or 0:.4f}")
@@ -312,7 +361,7 @@ def cmd_run(cfg: Config) -> int:
 
     set_output("cost-usd", f"{result.cost_usd or 0:.4f}")
     set_output("comments-posted", str(len(review_comments)))
-    step_summary(f"## Claude PR review: #{number}\n\n- Model: `{cfg.model}` (effort {cfg.effort})\n"
+    step_summary(f"## Claude PR review: #{number}\n\n- Model: `{cfg.model}` (effort {cfg.effort}), auth: {cfg.auth_mode}\n"
                  f"- Cost: {cost}, {result.turns} turns, result `{result.subtype}`\n"
                  f"- Inline comments: {len(review_comments)}, other findings: {len(unanchored)}\n")
 

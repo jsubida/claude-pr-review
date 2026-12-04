@@ -1,0 +1,46 @@
+# Keyless variant: authenticates with Workload Identity Federation (GitHub OIDC), no API key secret.
+# Copy to .github/workflows/claude-review.yml. Set these repo or org *variables* (not secrets):
+#   ANTHROPIC_FEDERATION_RULE_ID  (fdrl_...)
+#   ANTHROPIC_ORGANIZATION_ID     (UUID from Console > Settings > Organization)
+#   ANTHROPIC_SERVICE_ACCOUNT_ID  (svac_...)
+# The federation rule decides which runs may authenticate; see the README's "Keyless authentication".
+name: Claude PR review
+
+on:
+  issue_comment:
+    types: [created]          # "/claude-review" comment (runs on the default branch)
+  workflow_dispatch:
+    inputs:
+      pr-number:
+        description: Pull request number to review
+        required: true
+  # Automatic reviews: enable only if your federation rule also matches pull_request runs
+  # (subject "repo:OWNER/REPO:*"); recommended for private repos only.
+  # pull_request:
+  #   types: [opened, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write             # lets the job request a GitHub OIDC token
+
+jobs:
+  review:
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '/claude-review') &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: claude-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr-number }}
+      cancel-in-progress: true
+    steps:
+      - uses: jsubida/claude-pr-review@v1
+        with:
+          federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          # workspace-id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}   # only if the rule covers several workspaces
+          pr-number: ${{ inputs.pr-number }}

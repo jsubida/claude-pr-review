@@ -13,6 +13,7 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  id-token: write
 jobs:
   review:
     if: >-
@@ -31,7 +32,12 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
+      # Keyless (federation) for comments and manual runs; PR-triggered runs fall back to the
+      # ANTHROPIC_API_KEY secret if one is set, because this public repo's rule matches main only.
       - uses: ./
         with:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          federation-rule-id: ${{ github.event_name != 'pull_request' && vars.ANTHROPIC_FEDERATION_RULE_ID || '' }}
+          organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
           pr-number: ${{ inputs.pr-number }}

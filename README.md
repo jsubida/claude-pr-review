@@ -11,14 +11,39 @@ It's built on the Claude Agent SDK and runs on the Claude API, so it uses API cr
 
 ## Quick start
 
-1. **API key.** In the Claude Console, open the organization that receives your plan's API credits and create an API key.
-2. **Secret.** Add the key to the repo you want reviewed as `ANTHROPIC_API_KEY`:
+Pick one way to authenticate:
+
+| | Keyless (Workload Identity Federation) | API key |
+|---|---|---|
+| Stored in GitHub | Three IDs as **variables** (not secrets) | `ANTHROPIC_API_KEY` secret |
+| Credential lifetime | Minutes; nothing to rotate or leak | Until it expires or is deleted |
+| Setup | Console org admin runs a short wizard | Create a key |
+| Example workflow | [`examples/claude-review-federated.yml`](examples/claude-review-federated.yml) | [`examples/claude-review.yml`](examples/claude-review.yml) |
+
+### Option A: keyless (recommended)
+
+1. **Console:** in the Claude Console org that receives your plan's API credits, open
+   *Settings → Workload identity → Connect workload → GitHub Actions*. The wizard creates the issuer,
+   a service account and a federation rule. Use a rule from the table under
+   [Keyless authentication](#keyless-authentication). Note the rule ID (`fdrl_…`), the service account ID
+   (`svac_…`) and your organization ID (*Settings → Organization*).
+2. **GitHub variables** (repo or org):
    ```bash
-   gh secret set ANTHROPIC_API_KEY --repo OWNER/REPO
+   gh variable set ANTHROPIC_FEDERATION_RULE_ID --repo OWNER/REPO --body fdrl_...
+   gh variable set ANTHROPIC_ORGANIZATION_ID   --repo OWNER/REPO --body 00000000-...
+   gh variable set ANTHROPIC_SERVICE_ACCOUNT_ID --repo OWNER/REPO --body svac_...
    ```
-   or go to *Settings → Secrets and variables → Actions → New repository secret*. An org admin can set it once as an organization secret instead.
-3. **Workflow.** Copy [`examples/claude-review.yml`](examples/claude-review.yml) to `.github/workflows/claude-review.yml` in that repo and commit it to the default branch.
-4. **Optional: review rules.** Copy [`examples/claude-review.md`](examples/claude-review.md) to `.github/claude-review.md` and edit it. The bot reads this file from the PR's *base* branch.
+3. **Workflow:** copy [`examples/claude-review-federated.yml`](examples/claude-review-federated.yml) to
+   `.github/workflows/claude-review.yml` and commit it to the default branch.
+
+### Option B: API key
+
+1. **API key.** In the Claude Console org that receives your plan's API credits, go to *Settings → API keys* and create a key.
+2. **Secret.** `gh secret set ANTHROPIC_API_KEY --repo OWNER/REPO` (or *Settings → Secrets and variables → Actions*).
+3. **Workflow.** Copy [`examples/claude-review.yml`](examples/claude-review.yml) to `.github/workflows/claude-review.yml`.
+
+Either way, you can optionally copy [`examples/claude-review.md`](examples/claude-review.md) to
+`.github/claude-review.md` and edit it. The bot reads it from the PR's *base* branch.
 
 ## Using it
 
@@ -34,12 +59,15 @@ To re-review automatically on every push, add `synchronize` to the `pull_request
 
 ## Configuration
 
-All inputs are optional except `anthropic-api-key`.
+All inputs are optional, but you need either `anthropic-api-key` or the three federation IDs.
 
 | Input | Default | Notes |
 |---|---|---|
 | `model` | `claude-sonnet-5-5` | `claude-haiku-5-5` is cheapest. `claude-opus-5-5` is deepest. |
 | `effort` | `medium` | `low` / `medium` / `high` / `xhigh` / `max`, or `none` to omit it (for a model that rejects the effort setting) |
+| `anthropic-api-key` | | API key auth. Not needed with federation. |
+| `federation-rule-id`, `organization-id`, `service-account-id` | | Keyless auth (all three together). |
+| `workspace-id` | | Federation only, when the rule covers more than one workspace. |
 | `max-budget-usd` | `1.00` | Hard stop per review, based on a client-side estimate. If it's hit, the bot posts an "incomplete" note. |
 | `max-turns` | `30` | Each file lookup uses about one turn. |
 | `max-diff-chars` | `150000` | Diff budget for the prompt. Bigger diffs are truncated, and the agent can still Read the files. |
@@ -56,6 +84,30 @@ All inputs are optional except `anthropic-api-key`.
 
 Outputs: `should-run`, `skipped-reason`, `cost-usd`, `comments-posted`.
 
+## Keyless authentication
+
+With `federation-rule-id`, `organization-id` and `service-account-id` set (and `permissions: id-token: write`
+on the job), the action requests a GitHub OIDC token and the Claude CLI exchanges it for a short-lived
+Anthropic token. A background thread writes a fresh GitHub token every minute, because each one lives about
+five minutes and can be exchanged only once. If you set both an API key and federation, federation is used.
+
+The federation rule decides which workflow runs can get a token. GitHub's `sub` claim differs by event:
+`/claude-review` comments and manual runs use `repo:OWNER/REPO:ref:refs/heads/<default branch>`, and
+PR-triggered runs use `repo:OWNER/REPO:pull_request`.
+
+| Rule | `subject_prefix` | `claims` | Reviews it allows |
+|---|---|---|---|
+| **Default branch only** (public repos) | `repo:OWNER/REPO:ref:refs/heads/main` | `repository_owner: OWNER`, `ref: refs/heads/main` | `/claude-review` comments and manual runs |
+| **Whole repo** (private repos) | `repo:OWNER/REPO:*` | `repository_owner: OWNER` | Also automatic reviews on PR open (uncomment `pull_request` in the workflow) |
+
+Anthropic's docs warn that a rule matching `pull_request` runs can also match runs from forks, so anyone who can
+open a PR could get a token. Use the default-branch rule for public repos. If you also want automatic reviews
+there, pass the API key secret on PR events (forks never receive secrets), as this repo's own
+[`claude-review.yml`](.github/workflows/claude-review.yml) does.
+
+If the exchange fails, the job log shows the CLI's error. *Console → Workload identity → Authentication history*
+shows the reason; `match_subject_prefix` means the rule's subject doesn't match the event.
+
 ## Cost
 
 You pay for tokens on the model you choose. Prompt caching across agent turns is automatic.
@@ -71,8 +123,9 @@ actual cost is in each review's footer and in the job summary. To spend less, us
 - **Sandbox.** A default-deny hook allows tool calls only inside the checkout. Before the agent starts, the bot deletes `.git` and every symlink.
   The checkout is made without persisted credentials. Repo-level `.claude/` settings, hooks, `CLAUDE.md`,
   skills and `.mcp.json` from the PR are **not** loaded.
-- **Secrets.** GitHub tokens are removed from the agent's environment. All output is scrubbed for API keys,
-  GitHub tokens and private keys before it's posted.
+- **Secrets.** GitHub tokens and the OIDC request token are removed from the agent's environment, and the OIDC token
+  file sits outside the checkout where the agent can't read it. All output is scrubbed for API keys,
+  GitHub tokens, JWTs and private keys before it's posted.
 - **Prompt injection.** PR text and code are marked as untrusted. The worst a malicious PR can do is make the review's comments wrong or misleading.
 - **Fork PRs.** GitHub doesn't pass secrets to `pull_request` runs from forks, so automatic reviews skip them.
   A maintainer can comment `/claude-review` after looking at the diff.
@@ -105,4 +158,4 @@ pip install pytest && python -m pytest -q
 
 Layout: `action.yml` (composite action) → `pr_review/main.py` (event handling, posting) →
 `agent.py` (Agent SDK call, prompt, output schema), `guard.py` (sandbox, redaction), `diff.py` (patch parsing,
-comment anchoring), `github.py` (REST client).
+comment anchoring), `federation.py` (OIDC token refresh), `github.py` (REST client).
